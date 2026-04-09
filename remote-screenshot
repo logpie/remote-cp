@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  remote-screenshot <host> [--latest] [--file /path/to/image] [--remote-dir DIR]
+
+Examples:
+  remote-screenshot mini
+  remote-screenshot yuxuan-ubuntu --latest
+  remote-screenshot mini --file ~/Desktop/Screenshot\ 2026-04-08\ at\ 10.00.00.png
+
+Behavior:
+  - Default mode opens an interactive screenshot selection on the local Mac.
+  - --latest uploads the newest screenshot from the local screenshot directory.
+  - --file uploads an explicit image path.
+  - The uploaded remote path is copied to the local clipboard as plain text.
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+shell_quote() {
+  printf "%q" "$1"
+}
+
+pick_latest_screenshot() {
+  local screenshot_dir="${1}"
+  local latest
+
+  latest="$(find "${screenshot_dir}" -maxdepth 1 -type f \( -name 'Screenshot *.png' -o -name 'Screen Shot *.png' -o -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' \) -print0 \
+    | xargs -0 ls -t 2>/dev/null \
+    | head -n 1 || true)"
+
+  [ -n "${latest}" ] || die "could not find a screenshot in ${screenshot_dir}"
+  printf '%s\n' "${latest}"
+}
+
+HOST=""
+MODE="capture"
+LOCAL_FILE=""
+REMOTE_DIR=".remote-screenshots"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --latest)
+      MODE="latest"
+      shift
+      ;;
+    --file)
+      [ $# -ge 2 ] || die "--file requires a path"
+      MODE="file"
+      LOCAL_FILE="$2"
+      shift 2
+      ;;
+    --remote-dir)
+      [ $# -ge 2 ] || die "--remote-dir requires a value"
+      REMOTE_DIR="$2"
+      shift 2
+      ;;
+    -*)
+      die "unknown flag: $1"
+      ;;
+    *)
+      if [ -z "${HOST}" ]; then
+        HOST="$1"
+      else
+        die "unexpected extra argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+[ -n "${HOST}" ] || {
+  usage
+  exit 1
+}
+
+require_cmd screencapture
+require_cmd scp
+require_cmd ssh
+
+SCREENSHOT_DIR="$(defaults read com.apple.screencapture location 2>/dev/null || printf '%s/Desktop\n' "$HOME")"
+
+if [ "${MODE}" = "capture" ]; then
+  mkdir -p "${TMPDIR:-/tmp}"
+  LOCAL_FILE="${TMPDIR:-/tmp}/remote-screenshot-$(date +%Y%m%d-%H%M%S).png"
+  echo "Select a region to capture..."
+  screencapture -i "${LOCAL_FILE}" || die "screenshot capture cancelled"
+  [ -s "${LOCAL_FILE}" ] || die "screenshot capture produced no file"
+elif [ "${MODE}" = "latest" ]; then
+  LOCAL_FILE="$(pick_latest_screenshot "${SCREENSHOT_DIR}")"
+elif [ "${MODE}" = "file" ]; then
+  [ -n "${LOCAL_FILE}" ] || die "--file requires a path"
+else
+  die "invalid mode: ${MODE}"
+fi
+
+[ -f "${LOCAL_FILE}" ] || die "local file does not exist: ${LOCAL_FILE}"
+
+BASENAME="$(basename "${LOCAL_FILE}")"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+REMOTE_NAME="${TIMESTAMP}-${BASENAME}"
+
+ssh "${HOST}" "mkdir -p $(shell_quote "${REMOTE_DIR}")"
+scp -q "${LOCAL_FILE}" "${HOST}:$(shell_quote "${REMOTE_DIR}/${REMOTE_NAME}")"
+
+REMOTE_PATH="$(ssh "${HOST}" "cd $(shell_quote "${REMOTE_DIR}") && pwd")/${REMOTE_NAME}"
+
+if command -v pbcopy >/dev/null 2>&1; then
+  printf '%s\n' "${REMOTE_PATH}" | pbcopy
+fi
+
+echo "Uploaded: ${LOCAL_FILE}"
+echo "Remote:   ${HOST}:${REMOTE_PATH}"
+echo "Clipboard now contains:"
+echo "${REMOTE_PATH}"

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+IMAGE_HELPER="$HOME/.local/bin/clipboard-image-to-file.swift"
+REMOTE_DIR=".remote-screenshots"
+REMOTE_TTL_DAYS="${REMOTE_TTL_DAYS:-7}"
+LOG_FILE="${TMPDIR:-/tmp}/tmux-smart-image-paste.log"
+
+pane_id="${1:-}"
+[ -n "$pane_id" ] || exit 64
+target_pane="$pane_id"
+
+tmux_notice() {
+  tmux display-message -t "$pane_id" -- "$1"
+}
+
+log() {
+  printf '%s pane=%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$pane_id" "$*" >> "$LOG_FILE"
+}
+
+remote_host() {
+  tmux show-options -pv -t "$target_pane" @smart_paste_ssh_host 2>/dev/null || true
+}
+
+window_target() {
+  tmux display-message -p -t "$pane_id" '#{session_name}:#{window_index}'
+}
+
+resolve_target_pane() {
+  local current_host window candidate_count candidate_pane
+
+  current_host="$(tmux show-options -pv -t "$pane_id" @smart_paste_ssh_host 2>/dev/null || true)"
+  if [ -n "$current_host" ]; then
+    target_pane="$pane_id"
+    return 0
+  fi
+
+  window="$(window_target)"
+  candidate_count="$(
+    tmux list-panes -t "$window" -F '#{pane_id}\t#{@smart_paste_ssh_host}' \
+      | awk -F '\t' '$2 != "" { count++ } END { print count + 0 }'
+  )"
+
+  if [ "$candidate_count" -eq 1 ]; then
+    candidate_pane="$(
+      tmux list-panes -t "$window" -F '#{pane_id}\t#{@smart_paste_ssh_host}' \
+        | awk -F '\t' '$2 != "" { print $1; exit }'
+    )"
+    if [ -n "$candidate_pane" ]; then
+      target_pane="$candidate_pane"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+save_clipboard_image() {
+  local output="$1"
+  "$IMAGE_HELPER" "$output"
+}
+
+upload_to_remote() {
+  local host="$1"
+  local local_file="$2"
+  local base remote_name remote_path
+
+  base="$(basename "$local_file")"
+  remote_name="$(date +%Y%m%d-%H%M%S)-${base}"
+
+  ssh "$host" "mkdir -p $(printf '%q' "$REMOTE_DIR") && find $(printf '%q' "$REMOTE_DIR") -type f -mtime +${REMOTE_TTL_DAYS} -delete 2>/dev/null || true" >/dev/null
+  scp -q "$local_file" "$host:$(printf '%q' "${REMOTE_DIR}/${remote_name}")"
+  remote_path="$(ssh "$host" "cd $(printf '%q' "$REMOTE_DIR") && pwd")/${remote_name}"
+  printf '%s\n' "$remote_path"
+}
+
+main() {
+  local host tmpfile remote_path
+
+  log "start"
+
+  if ! resolve_target_pane; then
+    log "no_target_pane_with_ssh_host"
+    tmux_notice "smart paste: no SSH pane found in this tmux window"
+    exit 0
+  fi
+  log "target_pane=${target_pane}"
+
+  host="$(remote_host)"
+  if [ -z "$host" ]; then
+    log "no_ssh_host"
+    tmux_notice "smart paste: no SSH host recorded for target pane"
+    exit 0
+  fi
+  log "host=${host}"
+
+  tmpfile="${TMPDIR:-/tmp}/tmux-smart-image-paste-$$.png"
+  TMUX_SMART_IMAGE_PASTE_TMPFILE="$tmpfile"
+  trap 'rm -f -- "${TMUX_SMART_IMAGE_PASTE_TMPFILE:-}"' EXIT
+
+  if ! save_clipboard_image "$tmpfile"; then
+    log "no_clipboard_image"
+    tmux_notice "smart paste: clipboard does not contain an image"
+    exit 0
+  fi
+  log "clipboard_image_saved=${tmpfile}"
+
+  if ! remote_path="$(upload_to_remote "$host" "$tmpfile")"; then
+    log "upload_failed"
+    tmux_notice "smart paste: upload failed for ${host}"
+    exit 0
+  fi
+  log "uploaded=${remote_path}"
+  tmux send-keys -t "$target_pane" -l -- "$remote_path"
+  log "path_sent"
+  tmux_notice "smart paste: uploaded image to ${host}"
+}
+
+main "$@"
